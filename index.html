@@ -431,6 +431,10 @@
                     <p class="halfinfo" id="reqtime">耗时：加载中...</p>
                 </div>
             </div>
+            <div id="captchaBox" style="display:none;margin-top:12px;padding:12px;border:1px solid #FADCBB;border-radius:8px;">
+                <p style="margin-bottom:8px;font-weight:bolder">该链接需要完成一次人机验证</p>
+                <iframe id="captchaFrame" title="人机验证" style="width:100%;height:64px;border:0;" referrerpolicy="no-referrer" sandbox="allow-scripts allow-same-origin allow-popups"></iframe>
+            </div>
             <div id="downdiv">
                 <div tabindex="0" role="button" title="在线播放" id="playlink" class="dlBtn">
                     <img alt="在线播放" src="./icon/play.svg" class="dlBtnIcon">
@@ -471,6 +475,59 @@
             Module.autoinit.initEverything();
             Module.msg.restore();
             ModuleLoader.loadRemote("homeAddon");
+
+            const $ = id => document.getElementById(id);
+            const CAPTCHA_ORIGIN = "https://h5.ctfile.com";
+            let captchaToken = "";
+            let captchaRound = 0;
+            let retryWithCaptcha = false;
+
+            const getToken = () => {
+                const value = ($("token").value || "").trim();
+                if (!value || value === "等待登录..." || value === "登录中...") {
+                    return "";
+                }
+                return value;
+            };
+            const hideCaptcha = () => {
+                $("captchaBox").style.display = "none";
+                $("captchaFrame").src = "about:blank";
+            };
+            const showCaptcha = (msg) => {
+                captchaToken = "";
+                retryWithCaptcha = true;
+                captchaRound += 1;
+                $("captchaBox").style.display = "block";
+                $("captchaBox").querySelector("p").innerText = msg || "该链接需要完成一次人机验证";
+                const params = new URLSearchParams({
+                    action: "share_passcode",
+                    lang: "zh-cn",
+                    theme: "light",
+                    source: "urlweb",
+                    api: "https://api.ctfile.com"
+                });
+                $("captchaFrame").src = "https://h5.ctfile.com/captcha/altcha.html?" + params.toString() + "&_=" + captchaRound;
+                Module.msg.change("请完成人机验证", "./icon/password.svg", "#FB966E");
+            };
+            window.addEventListener("message", (event) => {
+                if (event.origin !== CAPTCHA_ORIGIN) {
+                    return;
+                }
+                const data = event.data;
+                if (!data || data.source !== "ctfile-captcha" || data.type !== "altcha") {
+                    return;
+                }
+                if (data.event === "success" && typeof data.token === "string" && data.token) {
+                    captchaToken = data.token;
+                    hideCaptcha();
+                    Module.msg.change("人机验证完成，正在重试", "./icon/optimize.svg", "#86C166");
+                    if (retryWithCaptcha) {
+                        $("localParse").click();
+                    }
+                } else if (data.event === "error") {
+                    Module.msg.change("人机验证加载失败，请刷新重试", "./icon/error.svg", "rgba(232,48,21,0.6)");
+                }
+            }, false);
             //Init token
             document.getElementById("token").addEventListener("change", () => {
                 Module.pref.set("token", document.getElementById("token").value);
@@ -542,14 +599,12 @@
             document.getElementById("tokenhelp").onclick = () => {
                 location.replace("https://www.ctfile.com/p/login?ref=" + encodeURIComponent(location.origin));
             }
-            document.getElementById("localParse").onclick = async () => {
-                let getToken = () => {
-                    if (document.getElementById("token").value.length) {
-                        return document.getElementById("token").value;
-                    } else {
-                        return false;
-                    }
-                };
+            let linkRetry = 0;
+            const runParse = async () => {
+                const altchaToken = captchaToken;
+                captchaToken = "";
+                retryWithCaptcha = false;
+                hideCaptcha();
                 emptyfile();
                 document.getElementById("fileinfo").style.display = "block";
                 document.getElementById("nameloading").style.display = "block";
@@ -559,23 +614,52 @@
                     document.getElementById("filename").value = file.name;
                     document.getElementById("size").innerText = "体积：" + file.size;
                     document.getElementById("date").innerText = "日期：" + file.time;
-                }, document.getElementById("node").value);
+                }, document.getElementById("node").value, altchaToken);
                 document.getElementById("nameloading").style.display = "none";
                 document.getElementById("linkloading").style.display = "none";
+                if (file.needCaptcha) {
+                    showCaptcha(file.errormsg);
+                    return;
+                }
+                retryWithCaptcha = false;
                 if (file.success) {
                     document.getElementById("dllink").value = file.link;
                     document.getElementById("downdiv").style.display = "flex";
                     document.getElementById("downdiv").style.flexWrap = "wrap";
-                    const btn = Module.blobBtn.createBtn(file.link, file.name)
+                    const btn = Module.blobBtn.createBtn(file.link, file.name, async () => {
+                        const fresh = await recoverLink();
+                        const next = document.getElementById("blobBtn");
+                        if (fresh && fresh.success && next) {
+                            next.click();
+                        }
+                    });
                     document.getElementById("downdiv").appendChild(btn);
                     btn.tabIndex = 0;
                     btn.id = "blobBtn";
                     let link = new URL(file.link);
-                    let speed = Number(link.searchParams.get("spd")) * Number(link.searchParams.get("limit"));
+                    let speed = Number(file.speed) || Number(link.searchParams.get("spd")) || 0;
                     document.getElementById("speed").innerText = "限速：" + (speed ? util.bytesToSize(speed) + "/s" : "无上限");
                     let time = util.sec_to_time(util.covertSizeToByte(file.size) / Number(speed));
                     document.getElementById("reqtime").innerText = "耗时：" + (speed ? time : "取决于网速");
-                    document.getElementById("openlink").onclick = () => { window.open(file.link, "_blank") };
+                    document.getElementById("openlink").onclick = async () => {
+                        //先用极小分段探测直链是否有效，失效则换新链接再打开
+                        const status = await new Promise(resolve => {
+                            const probe = new XMLHttpRequest();
+                            probe.open("GET", file.link, true);
+                            probe.setRequestHeader("Range", "bytes=0-0");
+                            probe.onload = () => resolve(probe.status);
+                            probe.onerror = () => resolve(0);
+                            probe.send();
+                        });
+                        if (status === 503 || status === 403 || status === 410) {
+                            const fresh = await recoverLink();
+                            if (fresh && fresh.success) {
+                                window.open(fresh.link, "_blank");
+                            }
+                            return;
+                        }
+                        window.open(file.link, "_blank");
+                    };
                     document.getElementById("copylink").onclick = () => {
                         if (navigator.clipboard) {
                             navigator.clipboard.writeText(file.link).then(() => {
@@ -627,7 +711,29 @@
                     setTimeout(Module.msg.restore, 5000);
                 }
                 //第一次解析后展示广告
-                Module.adLoader.lazyinit();
+                if (Module.adLoader) {
+                    Module.adLoader.lazyinit();
+                }
+                return file;
+            };
+            document.getElementById("localParse").onclick = runParse;
+
+            //直链失效（503）时重新解析，避免用户手动再点一次
+            const recoverLink = async () => {
+                if (linkRetry >= 2) {
+                    Module.msg.change("直链持续失效，请手动重新解析", "./icon/error.svg", "rgba(232,48,21,0.6)");
+                    setTimeout(Module.msg.restore, 5000);
+                    return null;
+                }
+                linkRetry++;
+                Module.msg.change("直链已失效，正在重新解析…", "./icon/open.svg", "#86C166");
+                const fresh = await runParse();
+                if (fresh && fresh.success) {
+                    Module.msg.change("已获取新直链", "./icon/down.svg", "#86C166");
+                    setTimeout(Module.msg.restore, 2000);
+                    linkRetry = 0;
+                }
+                return fresh;
             };
 
             //Process query

@@ -69,6 +69,10 @@
             </g>
         </svg>
         <H3 id="loadtext" style="text-align:center;width:100%;">正在获取下载地址</H3>
+        <div id="captchaBox" style="display:none;margin-top:16px;">
+            <p id="captchaMsg" style="text-align:center;font-size:0.9em;">该链接需要人机验证</p>
+            <iframe id="captchaFrame" title="人机验证" style="width:100%;height:64px;border:0;" referrerpolicy="no-referrer" sandbox="allow-scripts allow-same-origin allow-popups"></iframe>
+        </div>
     </div>
 </body>
 <script>
@@ -87,13 +91,65 @@
     if (searchParams.get("pass")) {
         password = searchParams.get("pass")
     }
+    const loadtext = document.getElementById("loadtext");
+    let captchaToken = "";
+    let retryWithCaptcha = false;
+    let captchaRound = 0;
+    const hideCaptcha = () => {
+        document.getElementById("captchaBox").style.display = "none";
+        document.getElementById("captchaFrame").src = "about:blank";
+    };
+    const showCaptcha = (msg) => {
+        captchaToken = "";
+        retryWithCaptcha = true;
+        captchaRound += 1;
+        document.getElementById("captchaMsg").innerText = msg || "该链接需要完成一次人机验证";
+        document.getElementById("captchaBox").style.display = "block";
+        const params = new URLSearchParams({
+            action: "share_passcode",
+            lang: "zh-cn",
+            theme: "light",
+            source: "urlweb",
+            api: "https://api.ctfile.com"
+        });
+        document.getElementById("captchaFrame").src = "https://h5.ctfile.com/captcha/altcha.html?" + params.toString() + "&_=" + captchaRound;
+        loadtext.innerText = "请完成人机验证";
+    };
+    window.addEventListener("message", (event) => {
+        if (event.origin !== "https://h5.ctfile.com") {
+            return;
+        }
+        const data = event.data;
+        if (!data || data.source !== "ctfile-captcha" || data.type !== "altcha") {
+            return;
+        }
+        if (data.event === "success" && typeof data.token === "string" && data.token) {
+            captchaToken = data.token;
+            hideCaptcha();
+            loadtext.innerText = "验证完成，正在重试";
+            if (retryWithCaptcha) {
+                dl();
+            }
+        } else if (data.event === "error") {
+            loadtext.innerText = "人机验证加载失败，请刷新重试";
+        }
+    }, false);
     const dl = async () => {
-        const fileInfo = await ctfile.getByID(fileid, password)
+        const altchaToken = captchaToken;
+        captchaToken = "";
+        retryWithCaptcha = false;
+        hideCaptcha();
+        loadtext.innerText = "正在获取下载地址";
+        const fileInfo = await ctfile.getByID(fileid, password, "", null, "dx", altchaToken);
+        if (fileInfo.needCaptcha) {
+            showCaptcha(fileInfo.errormsg);
+            return;
+        }
         if (fileInfo.success) {
-            document.getElementById("loadtext").innerText = "正在发起下载"
+            loadtext.innerText = "正在发起下载"
             funDownload(fileInfo.link, fileInfo.name)
         } else {
-            document.getElementById("loadtext").innerText = "出错了，错误原因是:" + fileInfo.errormsg;
+            loadtext.innerText = "出错了，错误原因是:" + (fileInfo.errormsg || "未知错误");
         }
     }
     dl();
